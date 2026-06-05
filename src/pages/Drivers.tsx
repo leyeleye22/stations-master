@@ -92,7 +92,7 @@ export default function Drivers() {
       )}
 
       {showForm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm px-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 px-4">
           <div className="card p-5 w-full max-w-sm animate-slide-up">
             <h2 className="text-sm font-semibold text-ink mb-1">Nouveau chauffeur</h2>
             <p className="text-2xs text-muted mb-4">Nom + téléphone seulement. Pas d'email chauffeur.</p>

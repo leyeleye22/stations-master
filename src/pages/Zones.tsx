@@ -3,7 +3,7 @@ import { Map, MapPin, Truck, Bus } from "lucide-react";
 import { fetchZones } from "../lib/sm";
 
 interface Station { id: string; name: string; station_type: string; station_latitude: string; station_longitude: string; }
-interface Zone { id: number; name: string; city: string; zone_type: string; description: string; centroid_lat: number | null; centroid_lng: number | null; region: { code: string; name: string }; allocated_vehicles: number; stations: Station[]; }
+interface Zone { id: number | string; name: string; city: string; zone_type: string; description?: string; centroid_lat: number | null; centroid_lng: number | null; region?: { code: string; name: string } | null; allocated_vehicles: number; stations: Station[]; }
 
 const ZONE_TYPE_LABELS: Record<string, string> = {
   urban: "Zone urbaine",

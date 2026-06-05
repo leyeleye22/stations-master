@@ -10,7 +10,7 @@ interface Queue {
   station: { id: string; name: string };
   current_vehicle_count?: number;
 }
-interface Zone { id: number; name: string; stations?: { id: string; name: string; station_type: string }[] }
+interface Zone { id: number | string; name: string; stations?: { id: string; name: string; station_type: string }[] }
 
 const DIRECTIONS = ["east","west","north","south","central"];
 const UNIONS = ["gprtu","protoa","gcta","mixed"];
@@ -74,7 +74,7 @@ export default function Queues() {
 
       {/* Form modal */}
       {showForm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm px-4 overflow-y-auto py-8">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 px-4 overflow-y-auto py-8">
           <div className="card p-5 w-full max-w-md animate-slide-up">
             <h2 className="text-sm font-semibold text-ink mb-4">Nouvelle file d'attente</h2>
             <form onSubmit={submit} className="space-y-3">

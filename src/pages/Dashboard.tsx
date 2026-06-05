@@ -1,592 +1,156 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  Activity,
-  AlertCircle,
-  MapPin,
-  Radio,
-  Route,
-  Signal,
-  Sparkles,
-  TrainFront,
-  Truck,
-  Users,
-} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { BusFront, CircleDot, Layers3, Loader2, MapPin, Radio, RefreshCw, ShieldCheck } from "lucide-react";
 import { fetchDashboard, fetchLive, fetchZones } from "../lib/sm";
 
-interface Kpi {
-  total_vehicles: number;
-  live_vehicles: number;
-  total_drivers: number;
-  live_drivers: number;
-}
+type Zone = { id: string; name: string; city?: string; centroid_lat?: number | null; centroid_lng?: number | null; stations?: any[] };
+type LiveVehicle = { id?: string; lat?: number; lng?: number; latitude?: number; longitude?: number; registration_number?: string; reg?: string };
 
-interface DashboardZone {
-  id: number;
-  name: string;
-  city: string;
-  zone_type: string;
-  vehicle_count: number;
-}
-
-interface Station {
-  id: string;
-  name: string;
-  station_type: string;
-  station_latitude: string;
-  station_longitude: string;
-}
-
-interface Zone {
-  id: number;
-  name: string;
-  city: string;
-  zone_type: string;
-  description?: string;
-  centroid_lat: number | null;
-  centroid_lng: number | null;
-  allocated_vehicles: number;
-  stations: Station[];
-}
-
-interface LivePosition {
-  session_id: string;
-  driver_id: number;
-  driver_name: string;
-  vehicle_reg: string;
-  lat: number;
-  lng: number;
-  speed_kph: number | null;
-  heading: number | null;
-  last_ping_at: string | null;
-}
-
-interface DashData {
-  kpis: Kpi;
-  zones: DashboardZone[];
-  station_master: {
-    full_name: string;
-    region?: { name: string };
-    zone_count: number;
-  };
-}
-
-interface LiveData {
-  positions: LivePosition[];
-  stats: { active_sessions: number };
-}
-
-function timeAgo(iso: string | null): string {
-  if (!iso) return "no ping";
-  const diff = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
-  if (diff < 60) return `${diff}s ago`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  return `${Math.floor(diff / 3600)}h ago`;
-}
-
-function KpiCard({
-  label,
-  value,
-  sub,
-  icon: Icon,
-  tone,
-}: {
-  label: string;
-  value: number;
-  sub: string;
-  icon: React.FC<{ className?: string }>;
-  tone: "ember" | "success" | "info" | "warning";
-}) {
-  const tones = {
-    ember: "from-ember/15 to-ember/5 text-ember border-ember/15",
-    success: "from-success/15 to-success/5 text-success border-success/15",
-    info: "from-info/15 to-info/5 text-info border-info/15",
-    warning: "from-warning/15 to-warning/5 text-warning border-warning/15",
-  };
-
-  return (
-    <div className={`rounded-2xl border bg-gradient-to-br ${tones[tone]} p-4 shadow-card hover:-translate-y-0.5 transition-all`}>
-      <div className="flex items-center justify-between mb-4">
-        <span className="kpi-label">{label}</span>
-        <div className="w-9 h-9 rounded-xl bg-white/80 flex items-center justify-center shadow-sm">
-          <Icon className="w-4 h-4" />
-        </div>
-      </div>
-      <p className="kpi-value">{value}</p>
-      <p className="text-xs text-muted mt-1">{sub}</p>
-    </div>
-  );
-}
-
-const GOOGLE_MAPS_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || "AIzaSyCG4LfpiOSBJirtRXakf2rB9XExAABVW_Q";
-let googleMapsPromise: Promise<void> | null = null;
-
-function loadGoogleMaps() {
-  const win = window as typeof window & { google?: { maps?: unknown } };
-  if (win.google?.maps) return Promise.resolve();
-  if (googleMapsPromise) return googleMapsPromise;
-
-  googleMapsPromise = new Promise((resolve, reject) => {
-    if (!GOOGLE_MAPS_KEY) {
-      reject(new Error("Missing VITE_GOOGLE_MAPS_API_KEY"));
-      return;
-    }
-
-    const existing = document.querySelector<HTMLScriptElement>('script[data-trotrolive-google-maps="true"]');
-    if (existing) {
-      existing.addEventListener("load", () => resolve(), { once: true });
-      existing.addEventListener("error", () => reject(new Error("Google Maps failed to load")), { once: true });
-      return;
-    }
-
-    const script = document.createElement("script");
-    script.dataset.trotroliveGoogleMaps = "true";
-    script.async = true;
-    script.defer = true;
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${GOOGLE_MAPS_KEY}&language=en&region=GH`;
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error("Google Maps failed to load"));
-    document.head.appendChild(script);
-  });
-
-  return googleMapsPromise;
-}
-
-function OperationsMap({ zones, livePositions }: { zones: Zone[]; livePositions: LivePosition[] }) {
-  const mapElRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<any>(null);
-  const overlaysRef = useRef<any[]>([]);
-  const [mapError, setMapError] = useState("");
-
-  const { stations, vehicles, center } = useMemo(() => {
-    const rawStations = zones
-      .flatMap((zone) =>
-        (zone.stations || []).map((station) => ({
-          id: station.id,
-          name: station.name,
-          zoneName: zone.name,
-          stationType: station.station_type,
-          lat: Number(station.station_latitude),
-          lng: Number(station.station_longitude),
-        }))
-      )
-      .filter((station) => Number.isFinite(station.lat) && Number.isFinite(station.lng));
-
-    const rawVehicles = livePositions
-      .map((position) => ({
-        id: position.session_id,
-        reg: position.vehicle_reg,
-        driver: position.driver_name,
-        speed: position.speed_kph,
-        lat: Number(position.lat),
-        lng: Number(position.lng),
-      }))
-      .filter((vehicle) => Number.isFinite(vehicle.lat) && Number.isFinite(vehicle.lng));
-
-    const allPoints = [...rawStations, ...rawVehicles];
-    const fallbackLat = zones.find((zone) => zone.centroid_lat)?.centroid_lat || 5.6037;
-    const fallbackLng = zones.find((zone) => zone.centroid_lng)?.centroid_lng || -0.187;
-    const centerPoint = allPoints.length
-      ? {
-          lat: allPoints.reduce((sum, point) => sum + point.lat, 0) / allPoints.length,
-          lng: allPoints.reduce((sum, point) => sum + point.lng, 0) / allPoints.length,
-        }
-      : { lat: fallbackLat, lng: fallbackLng };
-
-    return {
-      stations: rawStations,
-      vehicles: rawVehicles,
-      center: centerPoint,
-    };
-  }, [zones, livePositions]);
-
-  const sortedStations = useMemo(
-    () => [...stations].sort((a, b) => a.lng - b.lng || a.lat - b.lat),
-    [stations]
-  );
-  const centerLabel = zones[0]?.city || zones[0]?.name || "assigned zone";
-
-  useEffect(() => {
-    let cancelled = false;
-
-    loadGoogleMaps()
-      .then(() => {
-        if (cancelled || !mapElRef.current) return;
-        const maps = (window as any).google.maps;
-
-        if (!mapRef.current) {
-          mapRef.current = new maps.Map(mapElRef.current, {
-            center,
-            zoom: 13,
-            mapTypeId: "hybrid",
-            clickableIcons: true,
-            fullscreenControl: true,
-            mapTypeControl: true,
-            streetViewControl: false,
-            gestureHandling: "greedy",
-            styles: [
-              { featureType: "transit", elementType: "geometry", stylers: [{ color: "#f7d6e8" }] },
-              { featureType: "road.arterial", elementType: "geometry", stylers: [{ color: "#fff0f7" }] },
-              { featureType: "poi.business", stylers: [{ visibility: "off" }] },
-            ],
-          });
-        }
-
-        overlaysRef.current.forEach((overlay) => overlay.setMap?.(null));
-        overlaysRef.current = [];
-
-        const bounds = new maps.LatLngBounds();
-        const infoWindow = new maps.InfoWindow();
-        const hasPoints = stations.length > 0 || vehicles.length > 0;
-
-        sortedStations.forEach((station) => {
-          const position = { lat: station.lat, lng: station.lng };
-          bounds.extend(position);
-          const isMajor = station.stationType === "major_hub";
-          const marker = new maps.Marker({
-            map: mapRef.current,
-            position,
-            title: station.name,
-            label: { text: isMajor ? "H" : "S", color: isMajor ? "#ffffff" : "#be185d", fontWeight: "900" },
-            icon: {
-              path: maps.SymbolPath.CIRCLE,
-              scale: isMajor ? 13 : 10,
-              fillColor: isMajor ? "#be185d" : "#ffffff",
-              fillOpacity: 1,
-              strokeColor: "#be185d",
-              strokeWeight: isMajor ? 3 : 2,
-            },
-          });
-          marker.addListener("click", () => {
-            infoWindow.setContent(`<strong>${station.name}</strong><br/><span>${station.zoneName}</span>`);
-            infoWindow.open({ anchor: marker, map: mapRef.current });
-          });
-          overlaysRef.current.push(marker);
-        });
-
-        vehicles.forEach((vehicle) => {
-          const position = { lat: vehicle.lat, lng: vehicle.lng };
-          bounds.extend(position);
-          const marker = new maps.Marker({
-            map: mapRef.current,
-            position,
-            title: vehicle.reg,
-            label: { text: "T", color: "#ffffff", fontWeight: "900" },
-            icon: {
-              path: maps.SymbolPath.FORWARD_CLOSED_ARROW,
-              scale: 6,
-              fillColor: "#16a34a",
-              fillOpacity: 1,
-              strokeColor: "#ffffff",
-              strokeWeight: 2,
-              rotation: 90,
-            },
-          });
-          marker.addListener("click", () => {
-            infoWindow.setContent(
-              `<strong>${vehicle.reg}</strong><br/><span>${vehicle.driver}</span><br/><span>${vehicle.speed != null ? `${Math.round(vehicle.speed)} km/h` : "GPS live"}</span>`
-            );
-            infoWindow.open({ anchor: marker, map: mapRef.current });
-          });
-          overlaysRef.current.push(marker);
-        });
-
-        if (sortedStations.length > 1) {
-          const polyline = new maps.Polyline({
-            map: mapRef.current,
-            path: sortedStations.map((station) => ({ lat: station.lat, lng: station.lng })),
-            geodesic: true,
-            strokeColor: "#db2777",
-            strokeOpacity: 0.88,
-            strokeWeight: 4,
-          });
-          overlaysRef.current.push(polyline);
-        }
-
-        if (hasPoints) {
-          mapRef.current.fitBounds(bounds, 72);
-        } else {
-          mapRef.current.setCenter(center);
-          mapRef.current.setZoom(13);
-        }
-      })
-      .catch((error) => {
-        setMapError(error instanceof Error ? error.message : "Google Maps unavailable");
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [center, sortedStations, stations, vehicles]);
-
-  return (
-    <section className="relative min-h-[620px] overflow-hidden rounded-3xl border border-border bg-black shadow-card">
-      <div ref={mapElRef} className="absolute inset-0" />
-
-      <div className="absolute left-4 top-4 z-10 w-[min(400px,calc(100%-32px))] rounded-3xl bg-white/95 shadow-2xl border border-white/70 backdrop-blur">
-        <div className="p-4 flex items-start justify-between gap-4 border-b border-border">
-        <div>
-          <p className="kpi-label">Operations map</p>
-          <h2 className="text-xl font-black text-ink tracking-tight">Zone control room</h2>
-          <p className="text-xs text-muted mt-1">
-            Centrée sur {centerLabel}: stations fixes, corridors, et trotros live du station master.
-          </p>
-        </div>
-        <div className="hidden sm:flex items-center gap-2 rounded-full bg-success-bg border border-success/20 px-3 py-1.5 text-xs font-semibold text-success">
-          <span className="w-2 h-2 rounded-full bg-success animate-pulse-dot" />
-          {vehicles.length} live
-        </div>
-      </div>
-
-        <div className="grid grid-cols-3 gap-2 p-4">
-          <div className="rounded-2xl bg-ember-100 border border-ember/15 p-3">
-            <p className="text-2xl font-black text-ember">{stations.length}</p>
-            <p className="kpi-label">stations</p>
-          </div>
-          <div className="rounded-2xl bg-success-bg border border-success/20 p-3">
-            <p className="text-2xl font-black text-success">{vehicles.length}</p>
-            <p className="kpi-label">live cars</p>
-          </div>
-          <div className="rounded-2xl bg-subtle border border-border p-3">
-            <p className="text-2xl font-black text-ink">{Math.max(stations.length - 1, 0)}</p>
-            <p className="kpi-label">links</p>
-          </div>
-        </div>
-
-        <div className="max-h-[330px] overflow-y-auto border-t border-border p-4 space-y-2">
-          {vehicles.length > 0 ? vehicles.slice(0, 5).map((vehicle) => (
-            <div key={vehicle.id} className="flex items-center gap-3 rounded-2xl bg-subtle p-3">
-              <div className="w-9 h-9 rounded-xl bg-success-bg text-success flex items-center justify-center">
-                <Truck className="w-4 h-4" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="text-sm font-bold text-ink truncate">{vehicle.reg}</p>
-                <p className="text-2xs text-muted truncate">{vehicle.driver}</p>
-              </div>
-              <p className="text-xs font-black text-success">{vehicle.speed != null ? `${Math.round(vehicle.speed)} km/h` : "GPS"}</p>
-            </div>
-          )) : (
-            <div className="rounded-2xl bg-subtle p-4 text-sm text-muted">No live trotro in this zone yet.</div>
-          )}
-
-          <div className="pt-2">
-            <p className="kpi-label mb-2">Fixed stations</p>
-            {stations.slice(0, 8).map((station) => (
-              <div key={station.id} className="mb-2 flex items-center gap-3 rounded-2xl border border-border bg-white p-3">
-                <MapPin className="w-4 h-4 text-ember" />
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-ink truncate">{station.name}</p>
-                  <p className="text-2xs text-muted truncate">{station.zoneName}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-
-        {stations.length === 0 && vehicles.length === 0 && (
-          <div className="absolute inset-0 flex items-center justify-center text-center px-8 z-10">
-            <div className="max-w-sm">
-              <MapPin className="w-9 h-9 text-muted mx-auto mb-3" />
-              <p className="text-sm font-bold text-ink">No station coordinates yet</p>
-              <p className="text-xs text-muted mt-1">Assign stations with coordinates to this station master to activate the control-room map.</p>
-            </div>
-          </div>
-        )}
-
-        {mapError && (
-          <div className="absolute left-4 right-4 bottom-4 z-10 rounded-2xl border border-amber-200 bg-white/95 p-3 text-xs font-semibold text-amber-700 shadow-card">
-            Google Maps unavailable: {mapError}
-          </div>
-        )}
-
-      <div className="absolute right-4 top-4 z-10 hidden lg:flex flex-wrap justify-end gap-2 max-w-[calc(100%-460px)]">
-        {["Stations", "Live trotros", "Queues", "Transit"].map((label) => (
-          <span key={label} className="rounded-full bg-white/95 px-4 py-2 text-sm font-bold text-ink shadow-card border border-white/70">
-            {label}
-          </span>
-        ))}
-      </div>
-
-      <div className="absolute bottom-4 right-4 z-10 rounded-2xl bg-black/70 px-4 py-3 text-white backdrop-blur">
-        <p className="text-xs font-bold uppercase tracking-widest text-white/60">Google Maps</p>
-        <p className="text-sm font-black">Satellite hybrid · {centerLabel}</p>
-      </div>
-    </section>
-  );
-}
-
-function LiveRail({ positions }: { positions: LivePosition[] }) {
-  return (
-    <section className="card p-4">
-      <div className="flex items-center justify-between mb-4">
-        <div>
-          <p className="kpi-label">Live fleet</p>
-          <h2 className="text-sm font-bold text-ink">Trotros in motion</h2>
-        </div>
-        <Radio className="w-4 h-4 text-success animate-pulse" />
-      </div>
-
-      {positions.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-border bg-subtle p-5 text-center">
-          <Signal className="w-8 h-8 text-muted mx-auto mb-2" />
-          <p className="text-sm font-bold text-ink">No live trotro yet</p>
-          <p className="text-xs text-muted mt-1">When drivers tap Go Live, they appear here and on the map.</p>
-        </div>
-      ) : (
-        <div className="space-y-2">
-          {positions.slice(0, 5).map((position) => (
-            <div key={position.session_id} className="flex items-center justify-between gap-3 rounded-2xl bg-subtle p-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-9 h-9 rounded-xl bg-success-bg text-success flex items-center justify-center">
-                  <Truck className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-ink truncate">{position.vehicle_reg}</p>
-                  <p className="text-2xs text-muted truncate">{position.driver_name}</p>
-                </div>
-              </div>
-              <div className="text-right flex-shrink-0">
-                <p className="text-xs font-bold text-ink">{position.speed_kph != null ? `${Math.round(position.speed_kph)} km/h` : "GPS"}</p>
-                <p className="text-2xs text-muted">{timeAgo(position.last_ping_at)}</p>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </section>
-  );
-}
+function fmt(value?: number | null) { return Number(value ?? 0).toLocaleString(); }
 
 export default function Dashboard() {
-  const [data, setData] = useState<DashData | null>(null);
+  const [dashboard, setDashboard] = useState<any>(null);
   const [zones, setZones] = useState<Zone[]>([]);
-  const [live, setLive] = useState<LiveData | null>(null);
+  const [liveVehicles, setLiveVehicles] = useState<LiveVehicle[]>([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    Promise.all([fetchDashboard(), fetchZones(), fetchLive()])
-      .then(([dash, zoneData, liveData]) => {
-        setData(dash);
-        setZones(zoneData.zones || []);
-        setLive(liveData);
-      })
-      .catch(() => {})
-      .finally(() => setLoading(false));
-  }, []);
+  const load = async () => {
+    setLoading(true);
+    try {
+      const [dash, zonePayload, livePayload] = await Promise.allSettled([fetchDashboard(), fetchZones(), fetchLive()]);
+      if (dash.status === "fulfilled") setDashboard(dash.value);
+      if (zonePayload.status === "fulfilled") setZones(zonePayload.value?.zones ?? []);
+      if (livePayload.status === "fulfilled") {
+        const raw = livePayload.value?.data ?? livePayload.value?.vehicles ?? (Array.isArray(livePayload.value) ? livePayload.value : []);
+        setLiveVehicles(raw);
+      }
+    } finally { setLoading(false); }
+  };
 
-  const kpis = data?.kpis;
-  const sm = data?.station_master;
-  const livePositions = live?.positions || [];
-  const stationCount = zones.reduce((count, zone) => count + (zone.stations?.length || 0), 0);
-  const cityNames = Array.from(new Set(zones.map((zone) => zone.city).filter(Boolean)));
+  useEffect(() => { void load(); }, []);
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="w-6 h-6 border-2 border-ember/30 border-t-ember rounded-full animate-spin" />
-      </div>
-    );
-  }
-
-  if (!data || !kpis) {
-    return (
-      <div className="p-5">
-        <div className="card p-8 flex flex-col items-center text-center gap-3">
-          <AlertCircle className="w-8 h-8 text-muted" />
-          <div>
-            <p className="text-sm font-medium text-ink">Profil non configuré</p>
-            <p className="text-xs text-muted mt-1">Votre profil Station Master n'est pas encore configuré par le super admin.</p>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const stations = useMemo(() => {
+    const fromZones = zones.flatMap((zone) => (zone.stations?.length ? zone.stations : [{ id: zone.id, name: zone.name, latitude: zone.centroid_lat, longitude: zone.centroid_lng, zoneName: zone.name }]));
+    return fromZones.slice(0, 12);
+  }, [zones]);
 
   return (
-    <div className="p-5 space-y-5 animate-fade-in">
-      <section className="rounded-3xl border border-ember/15 bg-gradient-to-br from-white via-[#fff7fb] to-ember/10 p-5 shadow-card overflow-hidden relative">
-        <div className="absolute -right-12 -top-16 w-48 h-48 rounded-full bg-ember/10 blur-2xl" />
-        <div className="relative flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
-          <div>
-            <div className="inline-flex items-center gap-2 rounded-full bg-white/80 border border-ember/15 px-3 py-1 text-2xs font-bold uppercase tracking-widest text-ember mb-3">
-              <Sparkles className="w-3.5 h-3.5" />
-              Master station brain
+    <main className="relative min-h-full overflow-hidden bg-brand-canvas text-brand-ink">
+      <section className="absolute inset-0">
+        <div className="h-full w-full bg-brand-soft opacity-50" style={{ backgroundImage: "radial-gradient(circle at 1px 1px, rgba(255,79,163,.15) 1px, transparent 0)", backgroundSize: "34px 34px" }} />
+        <svg className="absolute inset-0 h-full w-full opacity-60" viewBox="0 0 1000 700" preserveAspectRatio="none">
+          <path d="M130 510 C260 380 360 420 470 300 S710 160 890 230" fill="none" stroke="#FF4FA3" strokeWidth="7" strokeLinecap="round" opacity=".6" />
+          <path d="M220 210 C360 270 450 230 580 330 S760 520 920 440" fill="none" stroke="#FFB3D9" strokeWidth="4" strokeLinecap="round" strokeDasharray="12 12" opacity=".5" />
+        </svg>
+      </section>
+
+      <section className="relative z-10 grid min-h-screen gap-4 p-4 lg:grid-cols-[390px_1fr] lg:p-6">
+        <aside className="card p-5">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <p className="kpi-label text-brand-rose">Master station control</p>
+              <h1 className="mt-2 text-4xl font-black leading-none tracking-tight text-brand-ink">Local mobility room</h1>
+              <p className="mt-3 text-sm font-semibold leading-6 text-brand-muted">Manage your assigned hub: stations, trotros, drivers, mates and live movement.</p>
             </div>
-            <h1 className="text-3xl md:text-4xl font-black tracking-tight text-ink">
-              Control room, {sm?.full_name?.split(" ")[0] || "Station Master"}
-            </h1>
-            <p className="text-sm text-muted mt-2 max-w-2xl">
-              Gérez la redistribution humaine de {cityNames.join(", ") || sm?.region?.name || "votre zone"}: stations, files de chargement,
-              trotros live et corridors opérationnels.
-            </p>
+            <button onClick={load} className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-rose text-white shadow-rose-sm">
+              {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <RefreshCw className="h-5 w-5" />}
+            </button>
           </div>
 
-          <div className="grid grid-cols-3 gap-2 min-w-[280px]">
-            <div className="rounded-2xl bg-white/85 border border-border p-3">
-              <p className="text-xl font-black text-ink">{stationCount}</p>
-              <p className="kpi-label">stations</p>
+          <div className="mt-5 grid grid-cols-2 gap-3">
+            <div className="rounded-xl bg-brand-soft p-4 border border-brand-light/30">
+              <Layers3 className="h-5 w-5 text-brand-rose" />
+              <p className="mt-3 text-3xl font-black text-brand-ink">{fmt(stations.length)}</p>
+              <p className="kpi-label mt-1">stations</p>
             </div>
-            <div className="rounded-2xl bg-white/85 border border-border p-3">
-              <p className="text-xl font-black text-ink">{kpis.total_vehicles}</p>
-              <p className="kpi-label">trotros</p>
+            <div className="rounded-xl bg-success-bg p-4 border border-success/20">
+              <Radio className="h-5 w-5 text-route-green" />
+              <p className="mt-3 text-3xl font-black text-brand-ink">{fmt(liveVehicles.length)}</p>
+              <p className="kpi-label mt-1">live trotros</p>
             </div>
-            <div className="rounded-2xl bg-success-bg border border-success/20 p-3">
-              <p className="text-xl font-black text-success">{livePositions.length}</p>
-              <p className="kpi-label">live</p>
+            <div className="rounded-xl bg-brand-canvas p-4 border border-border">
+              <BusFront className="h-5 w-5 text-brand-rose" />
+              <p className="mt-3 text-3xl font-black text-brand-ink">{fmt(dashboard?.kpis?.total_vehicles)}</p>
+              <p className="kpi-label mt-1">fleet</p>
             </div>
+            <div className="rounded-xl bg-brand-canvas p-4 border border-border">
+              <ShieldCheck className="h-5 w-5 text-brand-rose" />
+              <p className="mt-3 text-3xl font-black text-brand-ink">{fmt(dashboard?.kpis?.total_drivers)}</p>
+              <p className="kpi-label mt-1">drivers</p>
+            </div>
+          </div>
+
+          <div className="mt-5 card-dark p-4">
+            <p className="kpi-label text-white/45">Ten-second control board</p>
+            <h2 className="mt-2 text-2xl font-black leading-tight text-white">Are my stations covered right now?</h2>
+            <div className="mt-4 grid gap-2">
+              {[
+                ["North Star", "departures with fresh GPS signal"],
+                ["Funnel", "station → queue → driver live → passenger visible"],
+                ["Next decision", "which station needs attention first"],
+              ].map(([label, value]) => (
+                <div key={label} className="rounded-xl bg-white/10 p-3">
+                  <p className="text-[9px] font-black uppercase tracking-[0.18em] text-brand-light">{label}</p>
+                  <p className="mt-1 text-sm font-black text-white">{value}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-5">
+            <p className="kpi-label">Fixed stations</p>
+            <div className="mt-3 space-y-2">
+              {stations.slice(0, 6).map((station: any, index) => (
+                <div key={station.id ?? index} className="flex items-center gap-3 rounded-xl border border-border bg-white p-3">
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-brand-soft text-brand-rose">
+                    <MapPin className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="truncate font-black text-brand-ink">{station.name}</p>
+                    <p className="truncate text-xs font-semibold text-brand-muted">{station.zoneName || station.city || "Assigned station"}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </aside>
+
+        <div className="relative min-h-[680px] overflow-hidden rounded-2xl bg-white/50 border border-white/70 shadow-lg backdrop-blur">
+          <div className="absolute right-5 top-5 z-20 flex gap-2">
+            {["Stations", "Live trotros", "Routes"].map((pill) => (
+              <span key={pill} className="rounded-full bg-white px-4 py-2.5 text-xs font-black shadow-md border border-border">{pill}</span>
+            ))}
+          </div>
+          {stations.slice(0, 8).map((station: any, index) => {
+            const x = 16 + (index * 23) % 72;
+            const y = 22 + (index * 17) % 58;
+            return (
+              <div key={station.id ?? index} className="absolute z-20" style={{ left: `${x}%`, top: `${y}%` }}>
+                <div className="flex h-14 w-14 items-center justify-center rounded-full border-4 border-white bg-gradient-rose text-sm font-black text-white shadow-xl shadow-rose-sm">S</div>
+                <p className="mt-2 max-w-[130px] rounded-full bg-white px-3 py-1 text-xs font-black shadow-md">{station.name}</p>
+              </div>
+            );
+          })}
+          {liveVehicles.slice(0, 12).map((vehicle, index) => {
+            const x = 20 + (index * 19) % 66;
+            const y = 28 + (index * 13) % 52;
+            return (
+              <div key={vehicle.id ?? index} className="absolute z-30 flex h-10 w-10 items-center justify-center rounded-full border-4 border-white bg-route-green text-white shadow-xl" style={{ left: `${x}%`, top: `${y}%` }}>
+                <BusFront className="h-5 w-5" />
+              </div>
+            );
+          })}
+          <div className="absolute bottom-5 right-5 z-20 card-dark p-4">
+            <p className="kpi-label text-white/45">Operational map</p>
+            <p className="mt-1 text-lg font-black text-white">Stations · Trotros · Routes</p>
+          </div>
+          <div className="absolute bottom-5 left-5 z-20 floating-panel p-4">
+            <div className="flex items-center gap-2 text-sm font-black text-brand-ink">
+              <CircleDot className="h-4 w-4 text-route-green" /> Local hub signal active
+            </div>
+            <p className="mt-1 text-xs font-semibold text-brand-muted">This map is scoped to the station master's assigned network.</p>
           </div>
         </div>
       </section>
-
-      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
-        <KpiCard label="Trotros assignés" value={kpis.total_vehicles} sub={`${kpis.live_vehicles} en signal live`} icon={Truck} tone="ember" />
-        <KpiCard label="Signaux actifs" value={kpis.live_vehicles} sub="Positions GPS chauffeur" icon={Radio} tone="success" />
-        <KpiCard label="Chauffeurs" value={kpis.total_drivers} sub={`${kpis.live_drivers} disponibles`} icon={Users} tone="info" />
-        <KpiCard label="Zones" value={sm?.zone_count || 0} sub={`${stationCount} stations fixes`} icon={Route} tone="warning" />
-      </div>
-
-      <div className="grid xl:grid-cols-[minmax(0,1fr)_360px] gap-5">
-        <OperationsMap zones={zones} livePositions={livePositions} />
-
-        <div className="space-y-5">
-          <LiveRail positions={livePositions} />
-
-          <section className="card p-4">
-            <div className="flex items-center gap-2 mb-4">
-              <TrainFront className="w-4 h-4 text-ember" />
-              <div>
-                <p className="kpi-label">Corridors</p>
-                <h2 className="text-sm font-bold text-ink">Stations under control</h2>
-              </div>
-            </div>
-            <div className="space-y-2">
-              {zones.length === 0 ? (
-                <p className="text-xs text-muted">No assigned zone yet.</p>
-              ) : (
-                zones.map((zone) => (
-                  <div key={zone.id} className="rounded-2xl border border-border bg-white p-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <p className="text-sm font-bold text-ink">{zone.name}</p>
-                        <p className="text-2xs text-muted mt-0.5">{zone.city} · {zone.zone_type}</p>
-                      </div>
-                      <span className="rounded-full bg-ember-100 px-2 py-1 text-2xs font-bold text-ember">
-                        {zone.allocated_vehicles} cars
-                      </span>
-                    </div>
-                    <div className="mt-3 flex items-center gap-2 text-2xs text-muted">
-                      <MapPin className="w-3.5 h-3.5" />
-                      <span>{zone.stations?.length || 0} fixed stations</span>
-                      <Activity className="w-3.5 h-3.5 ml-2" />
-                      <span>flow node</span>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </section>
-        </div>
-      </div>
-    </div>
+    </main>
   );
 }
